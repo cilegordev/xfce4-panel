@@ -2440,7 +2440,7 @@ xfce_tasklist_wireframe_hide (XfceTasklist *tasklist)
 
   if (tasklist->highlighted_window != NULL)
     {
-      xfw_window_set_highlighted (tasklist->highlighted_window, FALSE, NULL);
+      xfw_window_set_highlighted (tasklist->highlighted_window, NULL, FALSE, NULL);
       g_clear_object (&tasklist->highlighted_window);
     }
 }
@@ -2458,7 +2458,7 @@ xfce_tasklist_wireframe_show (XfceTasklist *tasklist,
   if (tasklist->highlighted_window != child->window)
     {
       xfce_tasklist_wireframe_hide (tasklist);
-      if (xfw_window_set_highlighted (child->window, TRUE, NULL))
+      if (xfw_window_set_highlighted (child->window, NULL, TRUE, NULL))
         tasklist->highlighted_window = g_object_ref (child->window);
     }
 }
