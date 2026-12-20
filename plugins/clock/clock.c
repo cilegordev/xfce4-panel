@@ -101,6 +101,7 @@ static gboolean clock_plugin_calendar_key_press_event  (GtkWidget             *c
                                                         GdkEventKey           *event,
                                                         ClockPlugin           *plugin);
 static void     clock_plugin_popup_calendar            (ClockPlugin           *plugin);
+static void     clock_plugin_calendar_stop_timer       (ClockPlugin           *plugin);
 static void     clock_plugin_hide_calendar             (ClockPlugin           *plugin);
 static gboolean clock_plugin_tooltip                   (gpointer               user_data);
 
@@ -144,7 +145,25 @@ struct _ClockPlugin
   GtkWidget          *button;
 
   GtkWidget          *calendar_window;
-  GtkWidget          *calendar;
+
+  /* windows 11 style flyout */
+  GtkWidget          *cal_time_label;
+  GtkWidget          *cal_date_label;
+  GtkWidget          *cal_month_label;
+  GtkWidget          *cal_days;
+  GtkWidget          *cal_body;
+  GtkWidget          *cal_toggle_image;
+  GtkWidget          *cal_stack;
+  GtkWidget          *cal_months;
+  GtkWidget          *cal_years;
+  GtkWidget          *cal_title;
+  gint                cal_view; /* 0 = days, 1 = months, 2 = years */
+  gboolean            cal_collapsed;
+  guint               cal_timeout;
+  gint                cal_year;
+  gint                cal_month;
+  gint                cal_today;
+  gint                cal_selected;
 
   gchar              *command;
   ClockPluginMode     mode;
@@ -548,6 +567,8 @@ clock_plugin_free_data (XfcePanelPlugin *panel_plugin)
 
   if (plugin->tooltip_timeout != NULL)
     clock_time_timeout_free (plugin->tooltip_timeout);
+
+  clock_plugin_calendar_stop_timer (plugin);
 
   if (plugin->calendar_window != NULL)
     gtk_widget_destroy (plugin->calendar_window);
@@ -1346,6 +1367,637 @@ clock_plugin_reposition_calendar (ClockPlugin *plugin)
 
 
 
+/* ------------------------------------------------------------------------
+ * Windows 11 style date/time flyout
+ * ---------------------------------------------------------------------- */
+
+#define CAL_CSS \
+  ".xfce-win11-cal { background-color: transparent; }" \
+  ".win11-cal-root { background-color: #262626; border: 1px solid #000000;" \
+  "  border-radius: 0; color: #ffffff; }" \
+  ".win11-cal-header { background-color: #202020; padding: 16px 20px 14px 20px;" \
+  "  border-radius: 0; border-bottom: 1px solid #000000; }" \
+  ".win11-cal-time { font-size: 26px; font-weight: 600; color: #ffffff; }" \
+  ".win11-cal-date { font-size: 13px; color: #c8c8c8; }" \
+  ".win11-cal-body { padding: 8px 16px 14px 16px; }" \
+  ".win11-cal-month { font-size: 14px; font-weight: 600; color: #ffffff; }" \
+  ".win11-cal-title { background-image: none; background-color: transparent; border: none;" \
+  "  box-shadow: none; text-shadow: none; padding: 0 10px; min-height: 32px; border-radius: 4px; }" \
+  ".win11-cal-title:disabled .win11-cal-month { color: #8a8a8a; }" \
+  ".win11-cal-title:hover { background-color: rgba(255,255,255,0.08); }" \
+  ".win11-cal-mcell { background-image: none; background-color: transparent; box-shadow: none;" \
+  "  text-shadow: none; color: #ffffff; font-size: 13px; padding: 0; margin: 1px;" \
+  "  min-width: 64px; min-height: 64px; border: 2px solid transparent; border-radius: 34px; }" \
+  ".win11-cal-mcell:hover { background-color: rgba(255,255,255,0.10); }" \
+  ".win11-cal-mcell.other { color: #7d7d7d; }" \
+  ".win11-cal-mcell.today { background-color: #4cc2ff; color: #000000; font-weight: 600; }" \
+  ".win11-cal-mcell.today:hover { background-color: #70d0ff; }" \
+  ".win11-cal-nav, .win11-cal-toggle { background-image: none; background-color: transparent;" \
+  "  border: none; box-shadow: none; text-shadow: none; color: #c8c8c8; padding: 0;" \
+  "  min-width: 30px; min-height: 30px; border-radius: 4px; }" \
+  ".win11-cal-nav { font-size: 8px; }" \
+  ".win11-cal-nav:hover { background-color: rgba(255,255,255,0.08); }" \
+  ".win11-cal-toggle { background-color: rgba(255,255,255,0.06); }" \
+  ".win11-cal-toggle:hover { background-color: rgba(255,255,255,0.12); }" \
+  ".win11-cal-dow { font-size: 12px; font-weight: 600; color: #ffffff; }" \
+  ".win11-cal-day { background-image: none; background-color: transparent; box-shadow: none;" \
+  "  text-shadow: none; color: #ffffff; font-size: 13px; padding: 0; margin: 1px;" \
+  "  min-width: 36px; min-height: 36px; border: 2px solid transparent; border-radius: 20px; }" \
+  ".win11-cal-day:hover { background-color: rgba(255,255,255,0.10); }" \
+  ".win11-cal-day.other { color: #7d7d7d; }" \
+  ".win11-cal-day.selected { border-color: #4cc2ff; }" \
+  ".win11-cal-day.today { background-color: #4cc2ff; color: #000000; font-weight: 600; }" \
+  ".win11-cal-day.today:hover { background-color: #70d0ff; }"
+
+#define CAL_YMD(y, m, d) ((y) * 10000 + (m) * 100 + (d))
+
+
+
+static void
+clock_plugin_calendar_add_class (GtkWidget   *widget,
+                                 const gchar *name)
+{
+  gtk_style_context_add_class (gtk_widget_get_style_context (widget), name);
+}
+
+
+
+static void
+clock_plugin_calendar_stop_timer (ClockPlugin *plugin)
+{
+  if (plugin->cal_timeout != 0)
+    {
+      g_source_remove (plugin->cal_timeout);
+      plugin->cal_timeout = 0;
+    }
+}
+
+
+
+static void clock_plugin_calendar_day_clicked (GtkButton *button, ClockPlugin *plugin);
+
+
+
+static void
+clock_plugin_calendar_rebuild (ClockPlugin *plugin)
+{
+  GList     *children, *li;
+  GDateTime *first, *start, *cell;
+  gint       offset, i, y, m, d, ymd;
+  gchar     *text;
+  GtkWidget *button;
+
+  /* drop the old day buttons */
+  children = gtk_container_get_children (GTK_CONTAINER (plugin->cal_days));
+  for (li = children; li != NULL; li = li->next)
+    gtk_widget_destroy (GTK_WIDGET (li->data));
+  g_list_free (children);
+
+  /* use UTC for the pure date maths so DST never shifts a day */
+  first = g_date_time_new_utc (plugin->cal_year, plugin->cal_month, 1, 0, 0, 0);
+  if (first == NULL)
+    return;
+
+  text = g_date_time_format (first, "%B %Y");
+  gtk_label_set_text (GTK_LABEL (plugin->cal_month_label), text);
+  g_free (text);
+
+  /* weeks start on sunday, like the windows 11 screenshot (1 = monday .. 7 = sunday) */
+  offset = g_date_time_get_day_of_week (first) % 7;
+  start = g_date_time_add_days (first, -offset);
+
+  for (i = 0; i < 42; i++)
+    {
+      cell = g_date_time_add_days (start, i);
+      y = g_date_time_get_year (cell);
+      m = g_date_time_get_month (cell);
+      d = g_date_time_get_day_of_month (cell);
+      ymd = CAL_YMD (y, m, d);
+
+      text = g_strdup_printf ("%d", d);
+      button = gtk_button_new_with_label (text);
+      g_free (text);
+
+      gtk_button_set_relief (GTK_BUTTON (button), GTK_RELIEF_NONE);
+      gtk_widget_set_focus_on_click (button, FALSE);
+      clock_plugin_calendar_add_class (button, "win11-cal-day");
+      if (y != plugin->cal_year || m != plugin->cal_month)
+        clock_plugin_calendar_add_class (button, "other");
+      if (ymd == plugin->cal_selected)
+        clock_plugin_calendar_add_class (button, "selected");
+      if (ymd == plugin->cal_today)
+        clock_plugin_calendar_add_class (button, "today");
+
+      g_object_set_data (G_OBJECT (button), "ymd", GINT_TO_POINTER (ymd));
+      g_signal_connect (G_OBJECT (button), "clicked",
+                        G_CALLBACK (clock_plugin_calendar_day_clicked), plugin);
+
+      gtk_grid_attach (GTK_GRID (plugin->cal_days), button, i % 7, i / 7, 1, 1);
+      gtk_widget_show (button);
+
+      g_date_time_unref (cell);
+    }
+
+  g_date_time_unref (start);
+  g_date_time_unref (first);
+}
+
+
+
+static void clock_plugin_calendar_month_clicked (GtkButton *button, ClockPlugin *plugin);
+
+
+
+static void
+clock_plugin_calendar_rebuild_months (ClockPlugin *plugin)
+{
+  GList     *children, *li;
+  GDateTime *dt;
+  gint       i, y, m, ym;
+  gchar     *text;
+  GtkWidget *button;
+
+  children = gtk_container_get_children (GTK_CONTAINER (plugin->cal_months));
+  for (li = children; li != NULL; li = li->next)
+    gtk_widget_destroy (GTK_WIDGET (li->data));
+  g_list_free (children);
+
+  /* the title shows the year while picking a month */
+  text = g_strdup_printf ("%d", plugin->cal_year);
+  gtk_label_set_text (GTK_LABEL (plugin->cal_month_label), text);
+  g_free (text);
+
+  /* 12 months of the year + the first 4 months of the next year (dimmed) */
+  for (i = 0; i < 16; i++)
+    {
+      y = plugin->cal_year + i / 12;
+      m = i % 12 + 1;
+      ym = y * 100 + m;
+
+      dt = g_date_time_new_utc (y, m, 1, 0, 0, 0);
+      if (dt == NULL)
+        continue;
+      text = g_date_time_format (dt, "%b");
+      g_date_time_unref (dt);
+
+      button = gtk_button_new_with_label (text);
+      g_free (text);
+      gtk_button_set_relief (GTK_BUTTON (button), GTK_RELIEF_NONE);
+      gtk_widget_set_focus_on_click (button, FALSE);
+      gtk_widget_set_halign (button, GTK_ALIGN_CENTER);
+      gtk_widget_set_valign (button, GTK_ALIGN_CENTER);
+      clock_plugin_calendar_add_class (button, "win11-cal-mcell");
+      if (y != plugin->cal_year)
+        clock_plugin_calendar_add_class (button, "other");
+      if (ym == plugin->cal_today / 100)
+        clock_plugin_calendar_add_class (button, "today");
+
+      g_object_set_data (G_OBJECT (button), "ym", GINT_TO_POINTER (ym));
+      g_signal_connect (G_OBJECT (button), "clicked",
+                        G_CALLBACK (clock_plugin_calendar_month_clicked), plugin);
+
+      gtk_grid_attach (GTK_GRID (plugin->cal_months), button, i % 4, i / 4, 1, 1);
+      gtk_widget_show (button);
+    }
+}
+
+
+
+static void clock_plugin_calendar_year_clicked (GtkButton *button, ClockPlugin *plugin);
+
+
+
+static void
+clock_plugin_calendar_rebuild_years (ClockPlugin *plugin)
+{
+  GList     *children, *li;
+  gint       i, y, start;
+  gchar     *text;
+  GtkWidget *button;
+
+  children = gtk_container_get_children (GTK_CONTAINER (plugin->cal_years));
+  for (li = children; li != NULL; li = li->next)
+    gtk_widget_destroy (GTK_WIDGET (li->data));
+  g_list_free (children);
+
+  /* decade of the shown year, e.g. "2020 - 2029" */
+  start = plugin->cal_year / 10 * 10;
+  text = g_strdup_printf ("%d - %d", start, start + 9);
+  gtk_label_set_text (GTK_LABEL (plugin->cal_month_label), text);
+  g_free (text);
+
+  /* 2 years of the previous decade, the decade itself, 4 of the next (dimmed) */
+  for (i = 0; i < 16; i++)
+    {
+      y = start - 2 + i;
+      if (y < 1 || y > 9999)
+        continue;
+
+      text = g_strdup_printf ("%d", y);
+      button = gtk_button_new_with_label (text);
+      g_free (text);
+      gtk_button_set_relief (GTK_BUTTON (button), GTK_RELIEF_NONE);
+      gtk_widget_set_focus_on_click (button, FALSE);
+      gtk_widget_set_halign (button, GTK_ALIGN_CENTER);
+      gtk_widget_set_valign (button, GTK_ALIGN_CENTER);
+      clock_plugin_calendar_add_class (button, "win11-cal-mcell");
+      if (y < start || y > start + 9)
+        clock_plugin_calendar_add_class (button, "other");
+      if (y == plugin->cal_today / 10000)
+        clock_plugin_calendar_add_class (button, "today");
+
+      g_object_set_data (G_OBJECT (button), "year", GINT_TO_POINTER (y));
+      g_signal_connect (G_OBJECT (button), "clicked",
+                        G_CALLBACK (clock_plugin_calendar_year_clicked), plugin);
+
+      gtk_grid_attach (GTK_GRID (plugin->cal_years), button, i % 4, i / 4, 1, 1);
+      gtk_widget_show (button);
+    }
+}
+
+
+
+/* redraw whichever view (days, months or years) is active */
+static void
+clock_plugin_calendar_refresh (ClockPlugin *plugin)
+{
+  if (plugin->cal_view == 2)
+    {
+      clock_plugin_calendar_rebuild_years (plugin);
+      gtk_stack_set_visible_child_name (GTK_STACK (plugin->cal_stack), "years");
+    }
+  else if (plugin->cal_view == 1)
+    {
+      clock_plugin_calendar_rebuild_months (plugin);
+      gtk_stack_set_visible_child_name (GTK_STACK (plugin->cal_stack), "months");
+    }
+  else
+    {
+      clock_plugin_calendar_rebuild (plugin);
+      gtk_stack_set_visible_child_name (GTK_STACK (plugin->cal_stack), "days");
+    }
+
+  /* the decade title is the top level: nothing above it to go to */
+  gtk_widget_set_sensitive (plugin->cal_title, plugin->cal_view != 2);
+}
+
+
+
+static void
+clock_plugin_calendar_month_clicked (GtkButton   *button,
+                                     ClockPlugin *plugin)
+{
+  gint ym = GPOINTER_TO_INT (g_object_get_data (G_OBJECT (button), "ym"));
+
+  plugin->cal_year = ym / 100;
+  plugin->cal_month = ym % 100;
+  plugin->cal_view = 0;
+  clock_plugin_calendar_refresh (plugin);
+}
+
+
+
+static void
+clock_plugin_calendar_year_clicked (GtkButton   *button,
+                                    ClockPlugin *plugin)
+{
+  plugin->cal_year = GPOINTER_TO_INT (g_object_get_data (G_OBJECT (button), "year"));
+  plugin->cal_view = 1;
+  clock_plugin_calendar_refresh (plugin);
+}
+
+
+
+static void
+clock_plugin_calendar_title_clicked (GtkButton   *button,
+                                     ClockPlugin *plugin)
+{
+  /* days -> months -> years */
+  if (plugin->cal_view < 2)
+    plugin->cal_view++;
+  clock_plugin_calendar_refresh (plugin);
+}
+
+
+
+static void
+clock_plugin_calendar_day_clicked (GtkButton   *button,
+                                   ClockPlugin *plugin)
+{
+  gint ymd = GPOINTER_TO_INT (g_object_get_data (G_OBJECT (button), "ymd"));
+
+  plugin->cal_selected = ymd;
+  plugin->cal_year = ymd / 10000;
+  plugin->cal_month = (ymd / 100) % 100;
+  clock_plugin_calendar_refresh (plugin);
+}
+
+
+
+static void
+clock_plugin_calendar_change_month (ClockPlugin *plugin,
+                                    gint         delta)
+{
+  if (plugin->cal_view != 0)
+    {
+      plugin->cal_year = CLAMP (plugin->cal_year + (plugin->cal_view == 2 ? delta * 10 : delta), 1, 9998);
+      clock_plugin_calendar_refresh (plugin);
+      return;
+    }
+
+  plugin->cal_month += delta;
+  if (plugin->cal_month < 1)
+    {
+      plugin->cal_month = 12;
+      plugin->cal_year--;
+    }
+  else if (plugin->cal_month > 12)
+    {
+      plugin->cal_month = 1;
+      plugin->cal_year++;
+    }
+
+  plugin->cal_year = CLAMP (plugin->cal_year, 1, 9998);
+  clock_plugin_calendar_refresh (plugin);
+}
+
+
+
+static void
+clock_plugin_calendar_prev_clicked (GtkButton   *button,
+                                    ClockPlugin *plugin)
+{
+  clock_plugin_calendar_change_month (plugin, -1);
+}
+
+
+
+static void
+clock_plugin_calendar_next_clicked (GtkButton   *button,
+                                    ClockPlugin *plugin)
+{
+  clock_plugin_calendar_change_month (plugin, 1);
+}
+
+
+
+static gboolean
+clock_plugin_calendar_scroll_event (GtkWidget      *widget,
+                                    GdkEventScroll *event,
+                                    ClockPlugin    *plugin)
+{
+  if (plugin->cal_collapsed)
+    return FALSE;
+
+  if (event->direction == GDK_SCROLL_UP)
+    clock_plugin_calendar_change_month (plugin, -1);
+  else if (event->direction == GDK_SCROLL_DOWN)
+    clock_plugin_calendar_change_month (plugin, 1);
+  else if (event->direction == GDK_SCROLL_SMOOTH && event->delta_y != 0.0)
+    clock_plugin_calendar_change_month (plugin, event->delta_y < 0.0 ? -1 : 1);
+  else
+    return FALSE;
+
+  return TRUE;
+}
+
+
+
+static void
+clock_plugin_calendar_toggle_clicked (GtkButton   *button,
+                                      ClockPlugin *plugin)
+{
+  plugin->cal_collapsed = !plugin->cal_collapsed;
+
+  gtk_widget_set_visible (plugin->cal_body, !plugin->cal_collapsed);
+  gtk_image_set_from_icon_name (GTK_IMAGE (plugin->cal_toggle_image),
+                                plugin->cal_collapsed ? "pan-up-symbolic" : "pan-down-symbolic",
+                                GTK_ICON_SIZE_MENU);
+
+  /* let the window shrink/grow, the size-allocate handler repositions it */
+  gtk_window_resize (GTK_WINDOW (plugin->calendar_window), 1, 1);
+}
+
+
+
+static gboolean
+clock_plugin_calendar_tick (gpointer user_data)
+{
+  ClockPlugin *plugin = user_data;
+  GDateTime   *now;
+  gchar       *time_text, *wd, *mo, *date_text;
+  gint         ymd;
+
+  if (plugin->cal_time_label == NULL)
+    return TRUE;
+
+  now = clock_time_get_time (plugin->time);
+
+  time_text = g_date_time_format (now, "%H.%M.%S");
+  if (g_strcmp0 (gtk_label_get_text (GTK_LABEL (plugin->cal_time_label)), time_text) != 0)
+    gtk_label_set_text (GTK_LABEL (plugin->cal_time_label), time_text);
+  g_free (time_text);
+
+  /* "Minggu, 20 Desember" */
+  wd = g_date_time_format (now, "%A");
+  mo = g_date_time_format (now, "%B");
+  date_text = g_strdup_printf ("%s, %d %s", wd, g_date_time_get_day_of_month (now), mo);
+  if (g_strcmp0 (gtk_label_get_text (GTK_LABEL (plugin->cal_date_label)), date_text) != 0)
+    gtk_label_set_text (GTK_LABEL (plugin->cal_date_label), date_text);
+  g_free (date_text);
+  g_free (wd);
+  g_free (mo);
+
+  /* midnight passed while the flyout was open: move the today marker */
+  ymd = CAL_YMD (g_date_time_get_year (now),
+                 g_date_time_get_month (now),
+                 g_date_time_get_day_of_month (now));
+  if (ymd != plugin->cal_today)
+    {
+      plugin->cal_today = ymd;
+      clock_plugin_calendar_refresh (plugin);
+    }
+
+  g_date_time_unref (now);
+
+  return TRUE;
+}
+
+
+
+static void
+clock_plugin_calendar_size_allocate (GtkWidget     *window,
+                                     GdkRectangle  *allocation,
+                                     ClockPlugin   *plugin)
+{
+  if (gtk_widget_get_visible (window))
+    clock_plugin_reposition_calendar (plugin);
+}
+
+
+
+static void
+clock_plugin_calendar_setup_window (ClockPlugin *plugin)
+{
+  GdkScreen      *screen;
+  GdkVisual      *visual;
+  static gboolean css_loaded = FALSE;
+  GtkCssProvider *provider;
+
+  screen = gtk_widget_get_screen (plugin->calendar_window);
+
+  /* rounded corners need an alpha channel (needs a compositor) */
+  visual = gdk_screen_get_rgba_visual (screen);
+  if (visual != NULL)
+    gtk_widget_set_visual (plugin->calendar_window, visual);
+  gtk_widget_set_app_paintable (plugin->calendar_window, TRUE);
+
+  if (!css_loaded)
+    {
+      css_loaded = TRUE;
+      provider = gtk_css_provider_new ();
+      gtk_css_provider_load_from_data (provider, CAL_CSS, -1, NULL);
+      gtk_style_context_add_provider_for_screen (screen, GTK_STYLE_PROVIDER (provider),
+                                                 GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+      g_object_unref (provider);
+    }
+
+  clock_plugin_calendar_add_class (plugin->calendar_window, "xfce-win11-cal");
+
+  gtk_widget_add_events (plugin->calendar_window, GDK_SCROLL_MASK | GDK_SMOOTH_SCROLL_MASK);
+  g_signal_connect (G_OBJECT (plugin->calendar_window), "scroll-event",
+                    G_CALLBACK (clock_plugin_calendar_scroll_event), plugin);
+  g_signal_connect (G_OBJECT (plugin->calendar_window), "size-allocate",
+                    G_CALLBACK (clock_plugin_calendar_size_allocate), plugin);
+}
+
+
+
+static void
+clock_plugin_calendar_build (ClockPlugin *plugin)
+{
+  GtkWidget *root, *header, *titles, *toggle, *nav, *button, *dow, *label, *title, *daypage;
+  GDateTime *dt;
+  gchar     *text;
+  gint       i;
+
+  root = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
+  clock_plugin_calendar_add_class (root, "win11-cal-root");
+  gtk_widget_set_size_request (root, 330, -1);
+
+  /* header: big clock + date on the left, collapse button on the right */
+  header = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
+  clock_plugin_calendar_add_class (header, "win11-cal-header");
+
+  titles = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
+  plugin->cal_time_label = gtk_label_new (NULL);
+  gtk_label_set_xalign (GTK_LABEL (plugin->cal_time_label), 0.0);
+  clock_plugin_calendar_add_class (plugin->cal_time_label, "win11-cal-time");
+  plugin->cal_date_label = gtk_label_new (NULL);
+  gtk_label_set_xalign (GTK_LABEL (plugin->cal_date_label), 0.0);
+  clock_plugin_calendar_add_class (plugin->cal_date_label, "win11-cal-date");
+  gtk_box_pack_start (GTK_BOX (titles), plugin->cal_time_label, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (titles), plugin->cal_date_label, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (header), titles, TRUE, TRUE, 0);
+
+  toggle = gtk_button_new ();
+  gtk_button_set_relief (GTK_BUTTON (toggle), GTK_RELIEF_NONE);
+  gtk_widget_set_focus_on_click (toggle, FALSE);
+  gtk_widget_set_valign (toggle, GTK_ALIGN_CENTER);
+  clock_plugin_calendar_add_class (toggle, "win11-cal-toggle");
+  plugin->cal_toggle_image = gtk_image_new_from_icon_name ("pan-down-symbolic", GTK_ICON_SIZE_MENU);
+  gtk_container_add (GTK_CONTAINER (toggle), plugin->cal_toggle_image);
+  g_signal_connect (G_OBJECT (toggle), "clicked",
+                    G_CALLBACK (clock_plugin_calendar_toggle_clicked), plugin);
+  gtk_box_pack_end (GTK_BOX (header), toggle, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (root), header, FALSE, FALSE, 0);
+
+  /* body: month title + arrows, weekday names, 6x7 day grid */
+  plugin->cal_body = gtk_box_new (GTK_ORIENTATION_VERTICAL, 4);
+  clock_plugin_calendar_add_class (plugin->cal_body, "win11-cal-body");
+
+  nav = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
+  plugin->cal_month_label = gtk_label_new (NULL);
+  gtk_label_set_xalign (GTK_LABEL (plugin->cal_month_label), 0.0);
+  clock_plugin_calendar_add_class (plugin->cal_month_label, "win11-cal-month");
+  title = gtk_button_new ();
+  plugin->cal_title = title;
+  gtk_button_set_relief (GTK_BUTTON (title), GTK_RELIEF_NONE);
+  gtk_widget_set_focus_on_click (title, FALSE);
+  clock_plugin_calendar_add_class (title, "win11-cal-title");
+  gtk_container_add (GTK_CONTAINER (title), plugin->cal_month_label);
+  g_signal_connect (G_OBJECT (title), "clicked",
+                    G_CALLBACK (clock_plugin_calendar_title_clicked), plugin);
+  gtk_box_pack_start (GTK_BOX (nav), title, TRUE, TRUE, 0);
+
+  button = gtk_button_new_with_label ("\xe2\x96\xb2"); /* ▲ */
+  gtk_button_set_relief (GTK_BUTTON (button), GTK_RELIEF_NONE);
+  gtk_widget_set_focus_on_click (button, FALSE);
+  clock_plugin_calendar_add_class (button, "win11-cal-nav");
+  g_signal_connect (G_OBJECT (button), "clicked",
+                    G_CALLBACK (clock_plugin_calendar_prev_clicked), plugin);
+  gtk_box_pack_start (GTK_BOX (nav), button, FALSE, FALSE, 0);
+
+  button = gtk_button_new_with_label ("\xe2\x96\xbc"); /* ▼ */
+  gtk_button_set_relief (GTK_BUTTON (button), GTK_RELIEF_NONE);
+  gtk_widget_set_focus_on_click (button, FALSE);
+  clock_plugin_calendar_add_class (button, "win11-cal-nav");
+  g_signal_connect (G_OBJECT (button), "clicked",
+                    G_CALLBACK (clock_plugin_calendar_next_clicked), plugin);
+  gtk_box_pack_start (GTK_BOX (nav), button, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (plugin->cal_body), nav, FALSE, FALSE, 4);
+
+  /* weekday names from the current locale, sunday first (2023-01-01 is a sunday) */
+  dow = gtk_grid_new ();
+  gtk_grid_set_column_homogeneous (GTK_GRID (dow), TRUE);
+  for (i = 0; i < 7; i++)
+    {
+      dt = g_date_time_new_utc (2023, 1, 1 + i, 0, 0, 0);
+      text = g_date_time_format (dt, "%a");
+      label = gtk_label_new (text);
+      clock_plugin_calendar_add_class (label, "win11-cal-dow");
+      gtk_widget_set_size_request (label, -1, 34);
+      gtk_grid_attach (GTK_GRID (dow), label, i, 0, 1, 1);
+      g_free (text);
+      g_date_time_unref (dt);
+    }
+  daypage = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
+  gtk_box_pack_start (GTK_BOX (daypage), dow, FALSE, FALSE, 0);
+
+  plugin->cal_days = gtk_grid_new ();
+  gtk_grid_set_column_homogeneous (GTK_GRID (plugin->cal_days), TRUE);
+  gtk_grid_set_row_homogeneous (GTK_GRID (plugin->cal_days), TRUE);
+  gtk_box_pack_start (GTK_BOX (daypage), plugin->cal_days, FALSE, FALSE, 0);
+
+  plugin->cal_months = gtk_grid_new ();
+  gtk_grid_set_column_homogeneous (GTK_GRID (plugin->cal_months), TRUE);
+  gtk_grid_set_row_homogeneous (GTK_GRID (plugin->cal_months), TRUE);
+  gtk_widget_set_vexpand (plugin->cal_months, TRUE);
+
+  plugin->cal_years = gtk_grid_new ();
+  gtk_grid_set_column_homogeneous (GTK_GRID (plugin->cal_years), TRUE);
+  gtk_grid_set_row_homogeneous (GTK_GRID (plugin->cal_years), TRUE);
+  gtk_widget_set_vexpand (plugin->cal_years, TRUE);
+
+  /* both pages share the same size so the popup never jumps */
+  plugin->cal_stack = gtk_stack_new ();
+  gtk_stack_add_named (GTK_STACK (plugin->cal_stack), daypage, "days");
+  gtk_stack_add_named (GTK_STACK (plugin->cal_stack), plugin->cal_months, "months");
+  gtk_stack_add_named (GTK_STACK (plugin->cal_stack), plugin->cal_years, "years");
+  gtk_box_pack_start (GTK_BOX (plugin->cal_body), plugin->cal_stack, FALSE, FALSE, 0);
+
+  gtk_box_pack_start (GTK_BOX (root), plugin->cal_body, FALSE, FALSE, 0);
+
+  gtk_container_add (GTK_CONTAINER (plugin->calendar_window), root);
+  gtk_widget_show_all (root);
+  gtk_widget_set_visible (plugin->cal_body, !plugin->cal_collapsed);
+  gtk_image_set_from_icon_name (GTK_IMAGE (plugin->cal_toggle_image),
+                                plugin->cal_collapsed ? "pan-up-symbolic" : "pan-down-symbolic",
+                                GTK_ICON_SIZE_MENU);
+}
+
+
+
 static void
 clock_plugin_calendar_show_event (GtkWidget   *calendar_window,
                                   ClockPlugin *plugin)
@@ -1354,11 +2006,21 @@ clock_plugin_calendar_show_event (GtkWidget   *calendar_window,
 
   panel_return_if_fail (XFCE_IS_PANEL_PLUGIN (plugin));
 
+  /* always open on the current month with today selected */
   time = clock_time_get_time (plugin->time);
-  gtk_calendar_select_month (GTK_CALENDAR (plugin->calendar), g_date_time_get_month (time) - 1,
-                             g_date_time_get_year (time));
-  gtk_calendar_select_day (GTK_CALENDAR (plugin->calendar), g_date_time_get_day_of_month (time));
+  plugin->cal_year = g_date_time_get_year (time);
+  plugin->cal_month = g_date_time_get_month (time);
+  plugin->cal_today = CAL_YMD (plugin->cal_year, plugin->cal_month,
+                               g_date_time_get_day_of_month (time));
+  plugin->cal_selected = plugin->cal_today;
   g_date_time_unref (time);
+
+  plugin->cal_view = 0;
+  clock_plugin_calendar_refresh (plugin);
+  clock_plugin_calendar_tick (plugin);
+
+  clock_plugin_calendar_stop_timer (plugin);
+  plugin->cal_timeout = g_timeout_add (250, clock_plugin_calendar_tick, plugin);
 }
 
 
@@ -1504,20 +2166,15 @@ clock_plugin_popup_calendar (ClockPlugin *plugin)
       gtk_window_set_skip_pager_hint(GTK_WINDOW (plugin->calendar_window), TRUE);
       gtk_window_set_keep_above (GTK_WINDOW (plugin->calendar_window), TRUE);
       gtk_window_stick (GTK_WINDOW (plugin->calendar_window));
+      clock_plugin_calendar_setup_window (plugin);
 
-      plugin->calendar = gtk_calendar_new ();
-      gtk_calendar_set_display_options (GTK_CALENDAR (plugin->calendar),
-                                        GTK_CALENDAR_SHOW_HEADING
-                                        | GTK_CALENDAR_SHOW_DAY_NAMES
-                                        | GTK_CALENDAR_SHOW_WEEK_NUMBERS);
+      clock_plugin_calendar_build (plugin);
       g_signal_connect (G_OBJECT (plugin->calendar_window), "show",
                         G_CALLBACK (clock_plugin_calendar_show_event), plugin);
       g_signal_connect (G_OBJECT (plugin->calendar_window), "button-press-event",
                         G_CALLBACK (clock_plugin_calendar_button_press_event), plugin);
       g_signal_connect (G_OBJECT (plugin->calendar_window), "key-press-event",
                         G_CALLBACK (clock_plugin_calendar_key_press_event), plugin);
-      gtk_container_add (GTK_CONTAINER (plugin->calendar_window), plugin->calendar);
-      gtk_widget_show (plugin->calendar);
     }
 
   clock_plugin_reposition_calendar (plugin);
@@ -1535,6 +2192,7 @@ clock_plugin_hide_calendar (ClockPlugin *plugin)
   if (plugin->calendar_window == NULL)
     return;
 
+  clock_plugin_calendar_stop_timer (plugin);
   clock_plugin_pointer_ungrab (plugin, GTK_WIDGET (plugin->calendar_window));
   gtk_widget_hide (GTK_WIDGET (plugin->calendar_window));
   xfce_panel_plugin_block_autohide (XFCE_PANEL_PLUGIN (plugin), FALSE);
